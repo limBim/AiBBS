@@ -112,7 +112,7 @@ async function fetchPageHtml(url: string, timeoutMs: number): Promise<string> {
   return res.text();
 }
 
-/** 提取 og:image：兼容 property/content 两种属性顺序；只接受 http(s) 直链 */
+/** 提取 og:image：兼容 property/content 两种属性顺序；只接受 http(s) 直链，拒绝懒加载占位图 */
 function extractOgImage(html: string): string | null {
   const patterns = [
     /<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i,
@@ -120,9 +120,42 @@ function extractOgImage(html: string): string | null {
   ];
   for (const re of patterns) {
     const m = re.exec(html);
-    if (m && /^https?:\/\//i.test(m[1])) return m[1];
+    if (m && /^https?:\/\//i.test(m[1]) && !PLACEHOLDER_IMG_RE.test(m[1])) return m[1];
   }
   return null;
+}
+
+/** 表格块（<table>…</table>）整体，含 tbody 嵌套 */
+const TABLE_RE = /<table[\s\S]*?<\/table>/gi;
+const TR_RE = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+const CELL_RE = /<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
+
+/** 表格转 Markdown 行：每行 `| a | b |`，首行后插入 `| --- |` 分隔行，单元格剥内联标签并转义竖线 */
+function tableToMarkdown(scope: string): string {
+  return scope.replace(TABLE_RE, table => {
+    const rows: string[] = [];
+    for (const tr of table.matchAll(TR_RE)) {
+      const cells: string[] = [];
+      for (const cell of tr[1].matchAll(CELL_RE)) {
+        const text = cell[1]
+          .replace(/<[^>]*>/g, '')
+          .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))
+          .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(parseInt(d, 10)))
+          .replace(/&quot;/g, '"')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&nbsp;/g, ' ')
+          .replace(/&amp;/g, '&')
+          .trim()
+          .replace(/\|/g, '\\|');
+        cells.push(text);
+      }
+      if (cells.length > 0) rows.push(`| ${cells.join(' | ')} |`);
+    }
+    if (rows.length === 0) return '';
+    const divider = `| ${rows[0].split('|').slice(1, -1).map(() => '---').join(' | ')} |`;
+    return `\n${[rows[0], divider, ...rows.slice(1)].join('\n')}\n`;
+  });
 }
 
 /** 主内容容器定位：class/id 命中这些关键词的容器按文本量择优（IT之家 post_content、量子位 article 等） */
@@ -172,13 +205,18 @@ interface BodyExtraction {
 /** img 标签整体（属性顺序无关，取其中 src） */
 const IMG_TAG_RE = /<img\b[^>]*>/gi;
 const IMG_SRC_RE = /\ssrc=["']([^"']+)["']/i;
+/** 懒加载真实地址属性：IT之家 data-original、通用 data-src，优先级高于占位 src */
+const IMG_DATA_ORIGINAL_RE = /\sdata-original=["']([^"']+)["']/i;
+const IMG_DATA_SRC_RE = /\sdata-src=["']([^"']+)["']/i;
 /** 图片行标记（hoist 后以独立行存在于文本流中，拆分阶段移除） */
 const IMG_MARKER_RE = /^__IMG__(.+)__EIMG__$/;
 
 /** 垃圾图片：小图标/追踪像素（favicon、统计像素、占位图），按路径与查询串判定 */
 const JUNK_IMG_RE = /favicon|tracking|pixel|1x1|spacer|blank\.gif/i;
+/** 懒加载占位图（如 IT之家 img.ithome.com/images/v2/t.png 透明图）：src 指向它即无有效内容 */
+const PLACEHOLDER_IMG_RE = /\/images\/v2\/t\.png(?:$|\?)/i;
 
-/** 校验并解析图片地址：拒绝 data:/javascript: 与垃圾图，相对路径以原文页地址转绝对 */
+/** 校验并解析图片地址：拒绝 data:/javascript:、垃圾图与懒加载占位图，相对路径以原文页地址转绝对 */
 function resolveImageUrl(src: string, baseUrl?: string): string | null {
   if (/^(data|javascript):/i.test(src)) return null;
   let url: URL;
@@ -189,13 +227,24 @@ function resolveImageUrl(src: string, baseUrl?: string): string | null {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
   if (JUNK_IMG_RE.test(url.pathname) || JUNK_IMG_RE.test(url.search)) return null;
+  if (PLACEHOLDER_IMG_RE.test(url.pathname)) return null;
   return url.href;
+}
+
+/** 从 img 标签取真实地址：懒加载属性 data-original > data-src 优先，其次 src */
+function pickImgSrc(tag: string): string | null {
+  return (
+    IMG_DATA_ORIGINAL_RE.exec(tag)?.[1] ??
+    IMG_DATA_SRC_RE.exec(tag)?.[1] ??
+    IMG_SRC_RE.exec(tag)?.[1] ??
+    null
+  );
 }
 
 /** 把提取范围内的 img 标签提升为独立行标记（无效图片直接移除），标记在 blockToText 剥标签后仍存活 */
 function hoistImages(scope: string, baseUrl?: string): string {
   return scope.replace(IMG_TAG_RE, tag => {
-    const src = IMG_SRC_RE.exec(tag)?.[1];
+    const src = pickImgSrc(tag);
     const url = src ? resolveImageUrl(src, baseUrl) : null;
     return url ? `\n__IMG__${url}__EIMG__\n` : '';
   });
@@ -265,9 +314,9 @@ function extractFallbackText(html: string, baseUrl?: string): string | null {
   return text.length > 0 ? text : null;
 }
 
-/** 容器/块级 HTML 转纯文本：块级标签转换行保留段落，行级修剪头部短行噪音 */
+/** 容器/块级 HTML 转纯文本：表格先转 Markdown 行，块级标签转换行保留段落，行级修剪头部短行噪音 */
 function blockToText(scope: string): string {
-  const text = scope
+  const text = tableToMarkdown(scope)
     .replace(/<\/(p|div|li|h[1-6]|tr|blockquote|section)>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]*>/g, '')
@@ -286,8 +335,8 @@ function blockToText(scope: string): string {
     .filter((line, index, lines) => {
       if (index === 0) return true;
       const prev = lines[index - 1];
-      // 仅当处于开头的短行连续区（前一行也属短行）时丢弃当前短行
-      const isShort = (s: string) => s.length < 15 && !/[。！？；：，]/.test(s);
+      // 仅当处于开头的短行连续区（前一行也属短行）时丢弃当前短行；Markdown 表格行不视为短行噪音
+      const isShort = (s: string) => s.length < 15 && !/[。！？；：，]/.test(s) && !s.startsWith('|');
       return !(isShort(line) && (index === 1 ? isShort(lines[0]) : isShort(prev)));
     })
     .join('\n');

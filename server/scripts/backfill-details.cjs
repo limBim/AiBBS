@@ -23,7 +23,10 @@ async function main() {
   const { rows } = await pool.query(
     `SELECT id, title, body, source_url FROM contents
       WHERE type = 'news' AND source_url IS NOT NULL
-        AND (cover_url IS NULL OR body_images IS NULL OR source_url LIKE '%bestblogs.dev/article/%' OR ($1::text IS NOT NULL AND source_url LIKE '%' || $1 || '%'))
+        AND (cover_url IS NULL OR body_images IS NULL
+          OR cover_url LIKE '%images/v2/t.png%'
+          OR body_images::text LIKE '%images/v2/t.png%'
+          OR source_url LIKE '%bestblogs.dev/article/%' OR ($1::text IS NOT NULL AND source_url LIKE '%' || $1 || '%'))
       ORDER BY id ASC`,
     [urlKeyword]
   );

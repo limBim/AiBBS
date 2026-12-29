@@ -492,6 +492,65 @@ describe('正文图片提取 extractArticleDetail', () => {
     expect(extractArticleDetail('<article><p>纯文字正文段落。</p></article>').bodyImages).toEqual([]);
   });
 
+  it('懒加载图片：data-original 优先于 src 占位图（IT之家型页面）', async () => {
+    const { extractArticleDetail } = await import('../crawler/enrich');
+    const detail = extractArticleDetail(
+      '<article><p>正文第一段讲 FSD 全球扩张进展。</p>' +
+        '<img src="//img.ithome.com/images/v2/t.png" class="lazy" data-original="https://img.ithome.com/newsuploadfiles/2026/12/real.jpg?x-bce-process=image/format,f_auto">' +
+        '<p>正文第二段补充更多细节。</p></article>'
+    );
+    expect(detail.bodyImages).toEqual([
+      { url: 'https://img.ithome.com/newsuploadfiles/2026/12/real.jpg?x-bce-process=image/format,f_auto', para: 1 },
+    ]);
+  });
+
+  it('懒加载图片：无 data-original 时读 data-src，协议相对路径转绝对', async () => {
+    const { extractArticleDetail } = await import('../crawler/enrich');
+    const detail = extractArticleDetail(
+      '<article><p>正文第一段完整保留标点。</p>' +
+        '<img src="//img.site.com/images/v2/t.png" data-src="//img.site.com/photo/2026/pic.png"></article>',
+      'https://www.site.com/article/1'
+    );
+    expect(detail.bodyImages).toEqual([{ url: 'https://img.site.com/photo/2026/pic.png', para: 1 }]);
+  });
+
+  it('src 为占位图且无懒加载属性时不提取（避免收集透明占位图）', async () => {
+    const { extractArticleDetail } = await import('../crawler/enrich');
+    const detail = extractArticleDetail(
+      '<article><img src="//img.ithome.com/images/v2/t.png" class="lazy"><p>正文段落有标点。</p></article>'
+    );
+    expect(detail.bodyImages).toEqual([]);
+  });
+
+  it('og:image 为懒加载占位图时封面拒绝，封面为空', async () => {
+    const { extractArticleDetail } = await import('../crawler/enrich');
+    const detail = extractArticleDetail(
+      '<meta property="og:image" content="https://img.ithome.com/images/v2/t.png">'
+    );
+    expect(detail.coverUrl).toBeNull();
+  });
+
+  it('表格转 Markdown 行：th/td 各成单元格、首行后插入分隔行、内联标签剥除保留文本', async () => {
+    const { extractArticleDetail } = await import('../crawler/enrich');
+    const detail = extractArticleDetail(
+      `<article><p>正文先介绍各国开放情况。</p>
+        <table><tbody>
+          <tr class="firstRow"><td><strong>国家</strong></td><td><strong>开放时间</strong></td></tr>
+          <tr><td>美国</td><td>2020 年 10 月</td></tr>
+          <tr><td>中国</td><td>2025 年 2 月</td></tr>
+        </tbody></table>
+        <p>正文后续总结。</p></article>`
+    );
+    expect(detail.body).toContain('| 国家 | 开放时间 |');
+    expect(detail.body).toContain('| --- | --- |');
+    expect(detail.body).toContain('| 美国 | 2020 年 10 月 |');
+    expect(detail.body).toContain('| 中国 | 2025 年 2 月 |');
+    // 表格标签不得残留
+    expect(detail.body).not.toContain('<table');
+    expect(detail.body).not.toContain('<td');
+    expect(detail.body).toContain('正文后续总结。');
+  });
+
   it('fetchArticleDetail 补抓时同样携带正文图片，相对路径以原文页地址转绝对', async () => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = (() =>
